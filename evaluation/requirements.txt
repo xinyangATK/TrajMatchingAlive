@@ -1,0 +1,14 @@
+# Eval-only dependencies; use the existing pinned verl/vLLM runtime.
+math-verify==0.9.0
+anthropic==0.105.2
+fire
+wget
+appdirs
+tempdir
+multipledispatch
+termcolor
+rich
+tree_sitter>=0.22.0
+tree-sitter-python
+psutil
+pebble>=5.1.0

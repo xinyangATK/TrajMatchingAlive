@@ -1,0 +1,73 @@
+# Source and benchmark data for the training/evaluation image.
+
+.git/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Wheels are re-downloaded by the installer; don't ship the ~694 MB repo copies
+# into the build context or the image.
+*.whl
+**/*.whl
+
+# Local archives
+*.tar.gz
+*.bundle
+
+# Credentials never belong in a build context or image.
+**/wandb_key*.sh
+**/.env
+**/.env.*
+**/.netrc
+**/.git-credentials
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa
+**/id_ed25519
+**/credentials.json
+**/credentials.*.json
+**/serviceAccount*.json
+**/service-account*.json
+**/secret/
+**/secrets/
+**/.aws/
+**/.azure/
+**/.claude/
+**/.codex/
+**/.venv/
+**/venv/
+
+# Local run artifacts
+wandb/
+outputs/
+checkpoints/
+*.log
+
+**/*.safetensors
+**/pytorch_model*.bin
+**/adapter_model*.bin
+**/*.pt
+**/*.pth
+**/*.ckpt
+**/*.gguf
+**/hf_cache/
+**/model_cache/
+**/merged/
+**/global_step_*/
+**/eval_outputs/
+**/evalplus_results/
+**/lcb_outputs/
+**/eval_scratch/
+**/code_generation_lite/
+**/G-OPD-Training-Data/
+**/tmp/
+**/scratch/
+**/gitleaks-report.*
+
+/data/training/
+**/.DS_Store
+**/.idea/
+**/.vscode/
+*-private-preparation*/
