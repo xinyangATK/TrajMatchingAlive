@@ -1,90 +1,242 @@
+<div align="center">
+
 # Trajectory Matching While Alive
 
-Code for **Matching While Alive: A Survival View of On-Policy Trajectory Distillation**.
-Built on [G-OPD](https://github.com/RUCBM/G-OPD) and
-[verl](https://github.com/volcengine/verl).
+**Matching While Alive: A Survival View of On-Policy Trajectory Distillation**
 
-The implementation applies a detached, causal survival weight to the token-level
-on-policy distillation advantage. It supports single-teacher and multi-teacher
-training, reference-context distillation, and model/checkpoint evaluation.
-See [the algorithm and training flow](docs/PIPELINE.md) for the weighting rule,
-teacher routing, and configuration interfaces.
+Causal survival weighting for learning from student-generated trajectories.
 
-## Installation
+[Overview](#overview) · [Quick start](#quick-start) · [Training](#training) · [Inference](#inference) · [Evaluation](#evaluation) · [Documentation](#documentation)
 
-Use Linux x86-64 with NVIDIA GPUs, Python **3.10**, and a CUDA **12.4** compatible
-environment. Create and activate a dedicated environment first:
+</div>
+
+---
+
+## Overview
+
+Trajectory Matching While Alive weights each token's distillation advantage by the survival of its preceding response prefix. The student generates a response, a frozen teacher scores its tokens, and the actor applies a detached survival weight before the policy update.
+
+$$
+A_t = -w_t\,\ell_t, \qquad
+\ell_t = \log\pi_{\mathrm{student}}(y_t\mid x,y_{<t}) - \log\pi_{\mathrm{teacher}}(y_t\mid x,y_{<t}).
+$$
+
+The weight is **causal**: a token's mismatch affects subsequent weights. Padding receives zero weight, and gradients do not flow through the weights. See the [algorithm reference](docs/PIPELINE.md#survival-weighted-advantage) for the hazard construction and base-model correction.
+
+| Capability | Implementation |
+| :--- | :--- |
+| Single-teacher training | Score student responses with one math or code teacher |
+| Multi-teacher training | Route each row to its teacher using `extra_info.opd_teacher` |
+| Student inference | Export FSDP actor weights to Hugging Face format and generate with vLLM |
+| Model and checkpoint evaluation | Run math, EvalPlus, and optional LiveCodeBench benchmarks with validated outputs |
+
+### End-to-end flow
+
+```mermaid
+flowchart TD
+    D[Prepare and validate data] --> T[Student rollout and teacher scoring]
+    T --> W[Survival-weighted policy update]
+    W --> T
+    W --> C[Save FSDP actor checkpoint]
+    C --> H[Export Hugging Face model]
+    H --> I[Student-only inference]
+    C --> E[Merge and evaluate benchmarks]
+```
+
+Teacher scoring and survival weighting are training operations. Generation and benchmark evaluation use the student model alone.
+
+## Quick start
+
+Run commands below from the repository root. Training and model inference require a Linux machine with NVIDIA GPUs.
+
+### 1. Install the runtime
+
+The installer targets **Linux x86-64, Python 3.10, and CUDA 12.4**. Its core pins are PyTorch 2.6.0, vLLM 0.8.5.post1, and Transformers 4.51.1; FlashAttention is installed from a Python 3.10 Linux wheel.
 
 ```bash
 git clone https://github.com/xinyangATK/TrajMatchingAlive.git
 cd TrajMatchingAlive
+
 python3.10 -m venv .venv
 source .venv/bin/activate
 bash scripts/install.sh
 ```
 
-The installer sets up the training and evaluation dependencies, then installs
-the bundled verl with `--no-deps` to preserve dependency compatibility.
-The root `Dockerfile` provides the same installation:
+The installer adds the bundled `verl` as an editable package with `--no-deps`. Dependency definitions live in [the runtime installer](verl/scripts/install_vllm_sglang_mcore.sh) and [evaluation requirements](evaluation/requirements.txt).
+
+<details>
+<summary><strong>Container installation</strong></summary>
+
+The [Dockerfile](Dockerfile) packages the same runtime and repository:
 
 ```bash
 docker build --platform linux/amd64 -t traj-matching-alive .
+docker run --gpus all --ipc=host -it traj-matching-alive bash
 ```
 
-## Training data
+Mount persistent storage for downloaded models, training data, checkpoints, and evaluation outputs when running in a disposable container.
 
-Download the prepared data from
-[Keven16/G-OPD-Training-Data](https://huggingface.co/datasets/Keven16/G-OPD-Training-Data):
+</details>
+
+### 2. Prepare training data
 
 ```bash
 python3 scripts/prepare_data.py --domain all
 ```
 
-`scripts/prepare_data.py` downloads files, validates multi-teacher routing tags,
-and records dataset revisions and file hashes. `--domain` selects the data
-domain, `--revision` selects a dataset revision, and `--data-root` selects the
-destination. Use the same `DATA_ROOT` when preparing data and launching training.
+This downloads the prepared [G-OPD training data](https://huggingface.co/datasets/Keven16/G-OPD-Training-Data) into `data/training/G-OPD-Training-Data/`, checks multi-teacher routing tags, and records source revisions and file hashes. Use `--domain math`, `code`, or `multi` to select one training path.
+
+To use another storage location, set `DATA_ROOT` before both preparation and training:
+
+```bash
+export DATA_ROOT=/path/to/training-data
+python3 scripts/prepare_data.py --domain all
+```
+
+`DATA_ROOT` is the **parent** of `G-OPD-Training-Data/`. Dataset revisions can be selected with `--revision`; custom input files are described in the [launcher guide](verl/examples/coxopd/README.md#data-contract).
+
+### 3. Train a student
+
+```bash
+DOMAIN=math EXP_NAME=single_math bash scripts/train_single_teacher.sh
+```
+
+The launchers configure rollout tensor parallelism to **4**. Allocate at least four GPUs in a compatible layout, or override the parallelism for your allocation. Memory needs also depend on model sizes, response length, batch sizes, and frozen teacher/base models; see [resource configuration](verl/examples/coxopd/README.md#resource-configuration).
+
+By default, the example above writes checkpoints under `checkpoints/single_math/`. The trainer resumes from that directory when a checkpoint is available.
 
 ## Training
 
-| Entry point | Function |
-| --- | --- |
-| `scripts/train_single_teacher.sh` | Train with one teacher; `DOMAIN` selects math or code inputs |
-| `scripts/train_multi_teacher.sh` | Route each training row to its math or code teacher |
+Choose a training path:
 
-Both wrappers run from the repository root and forward Hydra overrides to the
-training launcher. Model, data, output, and distributed-launch interfaces are
-described in [the training flow](docs/PIPELINE.md).
+```bash
+# Single math teacher
+DOMAIN=math EXP_NAME=single_math bash scripts/train_single_teacher.sh
+
+# Single code teacher
+DOMAIN=code EXP_NAME=single_code bash scripts/train_single_teacher.sh
+
+# Per-row math/code teacher routing
+EXP_NAME=multi_teacher bash scripts/train_multi_teacher.sh
+```
+
+| Control | Purpose |
+| :--- | :--- |
+| `STUDENT_MODEL`, `TEACHER_MODEL` | Select the student and single teacher |
+| `MATH_TEACHER_MODEL`, `CODE_TEACHER_MODEL`, `BASE_MODEL` | Select the multi-teacher models and frozen base |
+| `COXOPD_ENABLED`, `COXOPD_BETA`, `COXOPD_P` | Enable survival weighting and control its risk and shape |
+| `TRAIN_FILE`, `VAL_FILES` | Override prepared training and validation files |
+| `EXP_NAME`, `CKPT_DIR` | Name the run and choose checkpoint storage |
+
+Append Hydra overrides to either training command to change trainer, actor, data, or rollout fields. The [launcher guide](verl/examples/coxopd/README.md) documents parameter precedence, data routing, resource controls, checkpoint retention, and multi-node execution.
+
+## Inference
+
+### Export a checkpoint
+
+FSDP checkpoints contain distributed actor shards. Merge a saved step into a Hugging Face model before standalone generation:
+
+```bash
+export CKPT_ROOT="$PWD/checkpoints/single_math"
+export STEP=$(cat "$CKPT_ROOT/latest_checkpointed_iteration.txt")
+export MODEL_PATH="$PWD/exports/single_math_step_${STEP}"
+
+python3 -m verl.model_merger merge \
+  --backend fsdp \
+  --local_dir "$CKPT_ROOT/global_step_${STEP}/actor" \
+  --target_dir "$MODEL_PATH"
+```
+
+The export includes model weights, configuration, and tokenizer metadata. Select a different saved checkpoint by setting `STEP` explicitly. Keep training checkpoints for optimizer and training-state recovery; the exported directory is the inference artifact.
+
+### Generate with the student
+
+After setting `MODEL_PATH` to the export above, this minimal example generates a response with the same non-thinking chat-template convention used by the launchers:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 - <<'PY'
+import os
+from transformers import AutoTokenizer
+from vllm import LLM, SamplingParams
+
+model_path = os.environ["MODEL_PATH"]
+tokenizer = AutoTokenizer.from_pretrained(model_path)
+prompt = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "Explain why the sum of two even integers is even."}],
+    tokenize=False,
+    add_generation_prompt=True,
+    enable_thinking=False,
+)
+llm = LLM(model=model_path, tensor_parallel_size=1)
+outputs = llm.generate([prompt], SamplingParams(temperature=0.0, max_tokens=512))
+print(outputs[0].outputs[0].text)
+PY
+```
+
+This example requires the exported model and its generation cache to fit on one GPU. Adjust visible GPUs and `tensor_parallel_size` together for larger models. For another model family, adapt its chat template and generation conventions.
 
 ## Evaluation
 
-`scripts/evaluate.sh` evaluates a Hugging Face model or an FSDP checkpoint.
-`scripts/evaluate_checkpoints.sh` discovers complete checkpoints and evaluates
-them across GPU groups. Both expose their arguments through `--help`.
+The unified evaluator generates responses, scores each requested benchmark, and verifies output completeness. It accepts either a Hugging Face model or a training checkpoint directory.
 
-Outputs include per-problem responses, manifests, logs, and JSON/CSV summaries.
-See [evaluation interfaces](evaluation/README.md) for benchmark selection,
-checkpoint merging, caching, and completion checks. Code benchmarks execute
-generated programs and require an isolated evaluation environment.
+**Evaluate a model:**
 
-## Repository layout
+```bash
+bash scripts/evaluate.sh \
+  --model "$MODEL_PATH" \
+  --gpus 0 --math-tp 1 --code-tp 1 \
+  --out eval_outputs/single_math
+```
+
+**Merge and evaluate the latest tracked checkpoint:**
+
+```bash
+bash scripts/evaluate.sh \
+  --checkpoint-root checkpoints/single_math \
+  --gpus 0 --math-tp 1 --code-tp 1 \
+  --out eval_outputs/single_math
+```
+
+Add `--step` to select a saved step. For several saved steps, use `scripts/evaluate_checkpoints.sh`; the [evaluation guide](evaluation/README.md) covers selectors, GPU grouping, sampling controls, and resume behavior.
+
+| Benchmark family | `--suites` identifiers |
+| :--- | :--- |
+| Math | `aime24`, `aime25`, `aime26`, `hmmt25_feb`, `hmmt25_nov` |
+| EvalPlus | `humaneval`, `mbpp` |
+| LiveCodeBench | `lcb` — add `--download-lcb` if the selected release is missing |
+
+The default suite list includes math and EvalPlus. LiveCodeBench is opt-in. Its current adapter uses the Qwen3NonThinking prompt style. Code scoring executes generated programs and should run in an isolated environment.
+
+Results are written under `eval_<hash>/` with a manifest, aggregate summary, per-problem outputs, and logs. Checkpoint sweeps additionally produce JSON and CSV summaries.
+
+## Documentation
+
+| Guide | Contents |
+| :--- | :--- |
+| [Training launchers](verl/examples/coxopd/README.md) | Launch modes, data contract, parameters, resources, resume, and distributed execution |
+| [Algorithm and pipeline](docs/PIPELINE.md) | Survival-weight equations, tensor flow, teacher routing, and source map |
+| [Evaluation](evaluation/README.md) | Model/checkpoint inputs, benchmark generation and scoring, sweeps, outputs, and caching |
+
+<details>
+<summary><strong>Repository map</strong></summary>
 
 ```text
-scripts/        Installation, data preparation, and launch commands
-verl/           Bundled training framework and distillation implementation
-evaluation/     Unified model/checkpoint evaluation and sweep orchestration
-math_eval/      Math generation and scoring
-code_eval/      Bundled EvalPlus/LiveCodeBench and benchmark data
-data/           Small, versioned math evaluation datasets
-docs/           Algorithm and training-flow documentation
+TrajMatchingAlive/
+├── scripts/                  Public installation, data, training, and evaluation entry points
+├── verl/
+│   ├── examples/coxopd/       Single-teacher and multi-teacher launchers
+│   └── verl/                 Training framework, actor, and survival-weight implementation
+├── evaluation/               Unified evaluation and checkpoint sweeps
+├── math_eval/                Mathematical response generation and scoring
+├── code_eval/                EvalPlus, LiveCodeBench, and code benchmark inputs
+├── data/                     Versioned math benchmark inputs
+└── docs/                     Algorithm and pipeline reference
 ```
+
+</details>
 
 ## Acknowledgments and licenses
 
-We thank [G-OPD](https://github.com/RUCBM/G-OPD),
-[verl](https://github.com/volcengine/verl),
-[EvalPlus](https://github.com/evalplus/evalplus), and
-[LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench).
-The inherited [MIT license](LICENSE) is preserved. Bundled projects retain their
-own licenses; see [third-party notices](THIRD_PARTY.md). Datasets have their own
-terms, including the [AIME 2026 notice](data/aime26/README.md).
+Built on [G-OPD](https://github.com/RUCBM/G-OPD) and [verl](https://github.com/volcengine/verl), with code evaluation from [EvalPlus](https://github.com/evalplus/evalplus) and [LiveCodeBench](https://github.com/LiveCodeBench/LiveCodeBench).
+
+The root [MIT license](LICENSE) and bundled projects' licenses are preserved. See [third-party notices](THIRD_PARTY.md) for component licenses. Model and dataset terms apply separately, including the [AIME 2026 data notice](data/aime26/README.md).

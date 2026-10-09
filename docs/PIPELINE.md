@@ -1,13 +1,34 @@
-# Algorithm and training flow
+# Algorithm and pipeline
+
+[Project home](../README.md) · [Training launchers](../verl/examples/coxopd/README.md) · [Evaluation guide](../evaluation/README.md)
+
+This reference follows a training batch from student rollout to policy update, then connects the saved actor to inference and evaluation. Operational commands and environment variables are maintained in the [launcher guide](../verl/examples/coxopd/README.md).
+
+## Training data flow
+
+| Stage | Input | Output and responsibility |
+| :--- | :--- | :--- |
+| Load data | Prepared Parquet rows | Prompts, scoring metadata, and optional per-row `opd_teacher` tags |
+| Generate responses | Prompts and current student | Sampled response tokens and their valid-token mask |
+| Score tokens | Student responses and frozen models | Student, teacher, and optional base-model log probabilities |
+| Construct the signal | Log probabilities and routing tags | A token-wise distillation signal `ell_t` |
+| Weight and update | Signal and response mask | Detached survival weights, advantages, and the selected policy loss |
+| Save the actor | Updated student and trainer state | FSDP checkpoints for resume, export, or evaluation |
+
+The launchers enable `actor_rollout_ref.actor.policy_loss.only_reverse_kl_advantages`. The actor constructs the distillation advantage in this branch, then sends it to the policy-loss function along with any rollout-correction weights.
 
 ## Survival-weighted advantage
 
-`compute_survival_weight_cox` in
-[`core_algos.py`](../verl/verl/trainer/ppo/core_algos.py) computes detached,
-causal token weights. For a response with `L` valid tokens, indexed from 1:
+For valid response positions indexed from one to `L`, the standard distillation signal is:
+
+$$
+\ell_t = \log\pi_{\mathrm{student}}(y_t\mid x,y_{<t})
+       - \log\pi_{\mathrm{teacher}}(y_t\mid x,y_{<t}).
+$$
+
+The survival weights are constructed as follows:
 
 ```text
-ell_t       = log pi_student(y_t) - log pi_teacher(y_t)
 delta_t     = 1 - exp(-max(ell_t, 0))
 S_0(t)      = 1 - (t / L)^p
 lambda_0(t) = log S_0(t - 1) - log S_0(t)
@@ -16,63 +37,64 @@ w_t         = exp(-H_t)
 A_t         = -w_t * ell_t
 ```
 
-The implementation clamps survival probabilities and risk exponents for
-numerical stability. The exclusive prefix sum makes a token's mismatch affect
-only later weights. Positions count valid response tokens; padding receives zero
-weight. Weights do not participate in gradient computation.
+`compute_survival_weight_cox` accepts the signal and a binary response mask, both shaped `(batch, response_length)`. It returns detached float32 weights of the same shape.
 
-[`DataParallelPPOActor.update_policy`](../verl/verl/workers/actor/dp_actor.py)
-constructs the distillation signal, applies the survival weights, and passes the
-resulting advantages to the selected policy loss.
+- **Causality:** the exclusive prefix sum uses only earlier mismatch terms. Token `t` first affects the weight of token `t + 1`.
+- **Masking:** positions count valid response tokens. Padding has zero weight.
+- **Numerical stability:** the implementation clamps survival probabilities and relative-risk exponents.
+- **Gradients:** weights are computed under `torch.no_grad()` from a detached signal.
 
-| Policy-loss field | Function |
-| --- | --- |
-| `only_reverse_kl_advantages` | Use the negative distillation signal as the advantage |
-| `coxopd_enabled` | Apply survival weighting within the reverse-KL advantage path |
-| `coxopd_beta` | Nonnegative coefficient controlling mismatch-dependent relative risk |
-| `coxopd_p` | Positive shape parameter of the position-based baseline survival |
-| `lambda_vals` | Scale the teacher's log-probability correction relative to a frozen base model |
-| `multi_teacher_distill` | Select the teacher using each row's `opd_teacher` tag |
+`beta` must be nonnegative, `p` positive, and the numerical survival floor `eps` strictly between zero and one. Disabling `coxopd_enabled` leaves the advantage as `-ell_t`. The flag is effective within the reverse-KL advantage path.
 
-These fields live under `actor_rollout_ref.actor.policy_loss`. The launcher
-variables `COXOPD_ENABLED`, `COXOPD_BETA`, `COXOPD_P`, and `LAMBDA_VALS` expose the
-corresponding fields. Disabling survival weighting uses `A_t = -ell_t`.
+## Teacher routing and base correction
 
-## Teacher selection and reference inputs
+Single-teacher training reads `ref_log_prob`. Multi-teacher training carries `extra_info.opd_teacher` from the dataset into the batch and selects the teacher for each row:
 
-Single-teacher distillation uses `ref_log_prob`. Multi-teacher data supplies
-`extra_info.opd_teacher`, which the dataset loader carries into the batch.
-The actor maps `math` to `ref_log_prob` and `code` to `base_ref_log_prob`.
+| Routing tag | Teacher log probabilities | Launcher model variable |
+| :--- | :--- | :--- |
+| `math` | `ref_log_prob` | `MATH_TEACHER_MODEL` |
+| `code` | `base_ref_log_prob` | `CODE_TEACHER_MODEL` |
 
-When base-model log probabilities are available and `lambda_vals` differs from
-one, the actor uses the corrected signal
-`ell_t = log pi_student - log pi_base - lambda_vals * (log pi_teacher - log pi_base)`.
-The same survival-weight function is applied to this signal. A coefficient of
-one reduces it to the student-teacher log-probability difference.
+The frozen base model supplies `base_log_prob`. When base-model fields are available and `lambda_vals` differs from one, the actor constructs:
 
-[`ref_input_utils.py`](../verl/verl/trainer/ppo/ref_input_utils.py) prepares
-reference prompts using a reference tokenizer, external critiques, or a supplied
-reference solution. It appends the student response tokens and constructs the
-corresponding attention masks and position IDs.
+```text
+ell_t = log pi_student - log pi_base
+        - lambda_vals * (log pi_teacher - log pi_base)
+```
 
-## Launch interfaces
+For `lambda_vals = 1`, the signal reduces to the student-teacher difference. Teacher selection and base correction happen **before** survival weighting. The weight function therefore receives whichever distillation signal the actor has constructed.
 
-The root training wrappers delegate to `verl/examples/coxopd/` and forward
-additional Hydra arguments to `verl.trainer.main_ppo`.
+Custom mixed data must provide valid routing tags; the prepared-data downloader validates them. The actor's fallback for missing tags uses the primary reference distribution, so tags are essential for the intended per-row routing.
 
-| Interface | Function |
-| --- | --- |
-| `DOMAIN` | Select math or code inputs for single-teacher training |
-| `STUDENT_MODEL`, `TEACHER_MODEL` | Select the student and single teacher |
-| `MATH_TEACHER_MODEL`, `CODE_TEACHER_MODEL`, `BASE_MODEL` | Select multi-teacher and frozen-base models |
-| `DATA_ROOT`, `TRAIN_FILE`, `VAL_FILES` | Select prepared data and override training/validation inputs |
-| `VAL_N`, `VAL_BATCH_SIZE`, `TOTAL_EPOCHS`, `TOTAL_STEPS` | Control validation sampling, batching, and training duration |
-| `PROJECT_NAME`, `EXP_NAME`, `CKPT_DIR` | Identify logs and checkpoint storage |
-| `N_GPUS`, `NNODES`, `MASTER_ADDR`, `NODE_RANK` | Configure distributed launch |
+## Reference-context support
 
-GPU allocation must be compatible with rollout tensor parallelism. Multi-node
-launches require consistent code, dependencies, and accessible data/model paths;
-the head node starts Ray and waits for the full allocation.
+The bundled trainer also supports reference scoring with a different prompt template, external critiques, or a supplied reference solution:
 
-Checkpoint saving, retention, and resume are managed by the trainer. Evaluation
-reads complete checkpoints through the [evaluation interfaces](../evaluation/README.md).
+| Utility in `ref_input_utils.py` | Reference context |
+| :--- | :--- |
+| `prepare_ref_model_inputs` | Re-encode prompts with the reference tokenizer and chat template |
+| `prepare_critique_distillation_inputs` | Add the student solution and an externally generated critique |
+| `prepare_ref_model_inputs_based_on_correct_solution` | Combine the problem and `extra_info.ref_solution` in one user message |
+
+These utilities append the existing student response token IDs and construct reference attention masks and position IDs. They require raw chat prompts and compatible response-token semantics. The two `coxopd` launchers enable raw chat data; reference-context modes require their own trainer configuration.
+
+## From training to inference
+
+An FSDP checkpoint stores actor shards plus training state. The model merger reads the checkpoint's `actor/` directory and writes Hugging Face weights, configuration, and tokenizer metadata. Standalone inference loads that exported student.
+
+The unified evaluator accepts either an exported model or a checkpoint root. For checkpoints, it validates the required files, merges into a cache, generates benchmark responses, scores them, and verifies completion. Teacher models and survival weights are used during training only.
+
+Use the [inference walkthrough](../README.md#inference) for export and generation, or the [evaluation guide](../evaluation/README.md) for checkpoint evaluation and sweeps.
+
+## Implementation map
+
+| Component | Source |
+| :--- | :--- |
+| Survival-weight construction | [`compute_survival_weight_cox`](../verl/verl/trainer/ppo/core_algos.py) |
+| Teacher selection, signal construction, and weighted advantage | [`DataParallelPPOActor.update_policy`](../verl/verl/workers/actor/dp_actor.py) |
+| Actor configuration fields | [`PolicyLossConfig`](../verl/verl/workers/config/actor.py) and [`actor.yaml`](../verl/verl/trainer/config/actor/actor.yaml) |
+| Teacher/base-model scoring and checkpointing | [`fsdp_workers.py`](../verl/verl/workers/fsdp_workers.py) |
+| Training orchestration and reference-input preparation | [`ray_trainer.py`](../verl/verl/trainer/ppo/ray_trainer.py) and [`ref_input_utils.py`](../verl/verl/trainer/ppo/ref_input_utils.py) |
+| Dataset metadata and teacher tags | [`rl_dataset.py`](../verl/verl/utils/dataset/rl_dataset.py) |
+| Model/checkpoint evaluation | [`run_eval.py`](../evaluation/run_eval.py) |
+| Checkpoint discovery and concurrent evaluation | [`sweep_eval.py`](../evaluation/sweep_eval.py) |
