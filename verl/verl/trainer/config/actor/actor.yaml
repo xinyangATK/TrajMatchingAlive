@@ -65,22 +65,22 @@ policy_loss:
   # KL divergence penalty coefficient
   ppo_kl_coef: 0.1
 
-  # Whether to use on-policy distillation. If true, only use reverse KL for advantages
+  # Use the negative distillation signal as the advantage.
   only_reverse_kl_advantages: false
 
-  # Lambda coefficient for on-policy distillation (OPD/G-OPD/ExOPD)
-  # lambda_vals=1.0: standard OPD
-  # lambda_vals!=1.0: G-OPD 
+  # Scale the teacher correction relative to a frozen base model; one gives standard reverse KL.
   lambda_vals: 1.0
 
-  # Whether to use multi-teacher distillation
-  # If false, uses single-teacher distillation path
-  # If true, uses multi-teacher distillation path (requires opd_teacher field in data)
+  # Select the teacher using each row's opd_teacher tag.
   multi_teacher_distill: false
 
-  # Cox-OPD replaces the reverse-KL advantage -ell_t with -w_t*ell_t.
+  # Apply detached survival weights within the reverse-KL advantage path.
   coxopd_enabled: false
+
+  # Nonnegative coefficient of mismatch-dependent relative risk.
   coxopd_beta: 3.0
+
+  # Positive shape parameter of the position-based baseline survival.
   coxopd_p: 2.0
 
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C

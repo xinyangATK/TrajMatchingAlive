@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the original prepared training files without changing their contents."""
+"""Download training data, validate teacher routing, and record file provenance."""
 import argparse
 from collections import Counter
 import hashlib

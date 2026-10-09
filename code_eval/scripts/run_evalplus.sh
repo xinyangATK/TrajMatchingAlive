@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Original positional interface: dataset model greedy temperature top_p n_samples.
+# Positional arguments: dataset model greedy temperature top_p n_samples.
 set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 DATASET=${1:-humaneval}

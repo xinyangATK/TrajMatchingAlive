@@ -1,18 +1,14 @@
 # Survival-weighted on-policy distillation
 
-These are the original training launchers. The public entry points are
-`scripts/train_single_teacher.sh` and `scripts/train_multi_teacher.sh` at the
-repository root; they forward all arguments to these scripts.
+`run_single_teacher.sh` launches distillation with one teacher.
+`run_multi_teacher.sh` selects a teacher from each row's `opd_teacher` tag.
+The repository-root wrappers `scripts/train_single_teacher.sh` and
+`scripts/train_multi_teacher.sh` forward arguments to these launchers.
 
-See the [project README](../../../README.md) and
-[training configuration](../../../docs/PIPELINE.md).
+`COXOPD_ENABLED` controls survival weighting, `COXOPD_BETA` controls the
+mismatch-dependent relative risk, and `COXOPD_P` controls the baseline survival
+shape. The launchers map these variables to the actor's policy-loss configuration.
 
-| Environment variable | Default | Meaning |
-| --- | --- | --- |
-| `COXOPD_ENABLED` | `true` | Enable survival weighting; `false` uses the OPD advantage |
-| `COXOPD_BETA` | `3.0` | Relative-risk coefficient |
-| `COXOPD_P` | `2.0` | Baseline survival shape |
-
-Single-teacher (`DOMAIN=math` or `code`) and multi-teacher interfaces remain
-available. Paths default to repository-local data/checkpoints and the normal
-user Hugging Face cache. W&B defaults to offline logging.
+See the [algorithm and training flow](../../../docs/PIPELINE.md) for formulas,
+teacher routing, and launch interfaces, and the [project README](../../../README.md)
+for installation and repository structure.

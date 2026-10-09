@@ -170,7 +170,7 @@ def main():
                     row.update(_index=start + offset, answer=str(item['answer']), model=args.model_path)
                     row['responses'] = [o.text.strip() for o in generation.outputs]
                     row['finish_reasons'] = [o.finish_reason for o in generation.outputs]
-                    # Preserve the previous reported length definition: re-tokenize stripped text.
+                    # Measure response length by tokenizing the stripped output text.
                     row['lengths'] = [len(tokenizer.encode(text, add_special_tokens=False)) for text in row['responses']]
                     scores = [score_answer(text, row['answer']) for text in row['responses']]
                     row['pred_answers'], row['acc_list'], row['scoring_errors'] = map(list, zip(*scores))
@@ -198,12 +198,10 @@ def main():
 
 
 def _kill_descendants():
-    """SIGKILL everything this process spawned, depth-first.
+    """Terminate descendant processes depth-first before a hard exit.
 
-    vLLM's V1 engine runs in a spawned child process. Leaving through os._exit skips vLLM's own
-    shutdown, so that child survives, gets reparented to init, and keeps its ~15 GB of GPU memory for
-    good -- which then starves every later job on the same card. Reaping the children ourselves is
-    what makes the hard exit safe.
+    os._exit bypasses vLLM shutdown, so its workers must be stopped explicitly
+    to release their GPU memory.
     """
     import subprocess as _sp
 

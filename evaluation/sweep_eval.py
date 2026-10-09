@@ -1,4 +1,4 @@
-"""Evaluate recent saved steps concurrently; one GPU per step, math then code."""
+"""Evaluate complete checkpoints concurrently across assigned GPU groups."""
 import copy
 import csv
 from datetime import datetime, timezone

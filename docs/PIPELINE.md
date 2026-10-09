@@ -1,77 +1,78 @@
-# Training configuration
+# Algorithm and training flow
 
-The G-OPD training path is retained. With `COXOPD_ENABLED=true`, a detached causal
-survival factor weights the reverse-KL advantage:
+## Survival-weighted advantage
+
+`compute_survival_weight_cox` in
+[`core_algos.py`](../verl/verl/trainer/ppo/core_algos.py) computes detached,
+causal token weights. For a response with `L` valid tokens, indexed from 1:
 
 ```text
-ell_t = log pi_student(y_t) - log pi_teacher(y_t)
-A_t   = -w_t * ell_t
+ell_t       = log pi_student(y_t) - log pi_teacher(y_t)
+delta_t     = 1 - exp(-max(ell_t, 0))
+S_0(t)      = 1 - (t / L)^p
+lambda_0(t) = log S_0(t - 1) - log S_0(t)
+H_t         = sum_{k < t} lambda_0(k) * exp(beta * delta_k)
+w_t         = exp(-H_t)
+A_t         = -w_t * ell_t
 ```
 
-`compute_survival_weight_cox` in `verl/verl/trainer/ppo/core_algos.py` computes the
-weights; `verl/verl/workers/actor/dp_actor.py` applies them before the existing
-policy loss. Each token's mismatch changes subsequent weights; padding has zero
-weight. Defaults are `COXOPD_BETA=3.0`, `COXOPD_P=2.0`. `COXOPD_ENABLED=false`
-restores the unweighted OPD advantage.
+The implementation clamps survival probabilities and risk exponents for
+numerical stability. The exclusive prefix sum makes a token's mismatch affect
+only later weights. Positions count valid response tokens; padding receives zero
+weight. Weights do not participate in gradient computation.
 
-## Entry points and data
+[`DataParallelPPOActor.update_policy`](../verl/verl/workers/actor/dp_actor.py)
+constructs the distillation signal, applies the survival weights, and passes the
+resulting advantages to the selected policy loss.
 
-After installation and data preparation, run from the repository root:
+| Policy-loss field | Function |
+| --- | --- |
+| `only_reverse_kl_advantages` | Use the negative distillation signal as the advantage |
+| `coxopd_enabled` | Apply survival weighting within the reverse-KL advantage path |
+| `coxopd_beta` | Nonnegative coefficient controlling mismatch-dependent relative risk |
+| `coxopd_p` | Positive shape parameter of the position-based baseline survival |
+| `lambda_vals` | Scale the teacher's log-probability correction relative to a frozen base model |
+| `multi_teacher_distill` | Select the teacher using each row's `opd_teacher` tag |
 
-```bash
-DOMAIN=math bash scripts/train_single_teacher.sh
-DOMAIN=code bash scripts/train_single_teacher.sh
-bash scripts/train_multi_teacher.sh
-```
+These fields live under `actor_rollout_ref.actor.policy_loss`. The launcher
+variables `COXOPD_ENABLED`, `COXOPD_BETA`, `COXOPD_P`, and `LAMBDA_VALS` expose the
+corresponding fields. Disabling survival weighting uses `A_t = -ell_t`.
 
-Wrappers delegate to the original launchers under `verl/examples/coxopd/`. All
-three use batch size 1024, learning rate 1e-5, prompt length 2048, response length
-16384, and one rollout per prompt. Additional Hydra arguments are forwarded.
+## Teacher selection and reference inputs
 
-| Run | Training file under `G-OPD-Training-Data/` | Validation | Run length |
-| --- | --- | --- | --- |
-| Single math | `DeepMath-103K/train_filtered_level6.parquet` | AIME24/25, n=32 | 2 epochs |
-| Single code | `Eurus/code_train.parquet` | Eurus code, n=1 | 100 steps, epoch cap 5 |
-| Multi teacher | `math_and_code/train.parquet` | AIME24/25 and Eurus code, n=1 | 2 epochs |
+Single-teacher distillation uses `ref_log_prob`. Multi-teacher data supplies
+`extra_info.opd_teacher`, which the dataset loader carries into the batch.
+The actor maps `math` to `ref_log_prob` and `code` to `base_ref_log_prob`.
 
-`DATA_ROOT` is the parent of `G-OPD-Training-Data/`, defaulting to
-`<repository>/data/training`. `TRAIN_FILE` and `VAL_FILES` override inputs;
-`VAL_N`, `VAL_BATCH_SIZE`, `TOTAL_EPOCHS`, and `TOTAL_STEPS` override run settings.
-Keep paths consistent between preparation and training.
+When base-model log probabilities are available and `lambda_vals` differs from
+one, the actor uses the corrected signal
+`ell_t = log pi_student - log pi_base - lambda_vals * (log pi_teacher - log pi_base)`.
+The same survival-weight function is applied to this signal. A coefficient of
+one reduces it to the student-teacher log-probability difference.
 
-Multi-teacher data must retain `extra_info.opd_teacher` (`math` or `code`) on every
-row. The loader carries it into the batch, and the actor selects the corresponding
-teacher before computing survival weights. `LAMBDA_VALS=1.0` uses standard
-per-teacher reverse KL. The G-OPD routing path also loads a frozen base model
-(`BASE_MODEL`, default `STUDENT_MODEL`). Preparation checks tags and records counts
-without altering the mixture.
+[`ref_input_utils.py`](../verl/verl/trainer/ppo/ref_input_utils.py) prepares
+reference prompts using a reference tokenizer, external critiques, or a supplied
+reference solution. It appends the student response tokens and constructs the
+corresponding attention masks and position IDs.
 
-## Models, hardware, and logging
+## Launch interfaces
 
-See the [root README](../README.md) for model defaults and overrides. Supply local
-immutable snapshots for fixed revisions; training model IDs are not pinned.
-`N_GPUS` defaults to `nvidia-smi`'s GPU count. Rollout TP defaults to 4; use a
-compatible allocation or override
-`actor_rollout_ref.rollout.tensor_model_parallel_size`. Memory requirements depend
-on response length, batch size, and the additional frozen models.
+The root training wrappers delegate to `verl/examples/coxopd/` and forward
+additional Hydra arguments to `verl.trainer.main_ppo`.
 
-W&B defaults to offline logging. Set `WANDB_MODE=online` after authenticating, or
-append `trainer.logger='["console"]'` for console-only logging. `HF_HOME` uses the
-normal user cache unless overridden. Never commit credentials.
+| Interface | Function |
+| --- | --- |
+| `DOMAIN` | Select math or code inputs for single-teacher training |
+| `STUDENT_MODEL`, `TEACHER_MODEL` | Select the student and single teacher |
+| `MATH_TEACHER_MODEL`, `CODE_TEACHER_MODEL`, `BASE_MODEL` | Select multi-teacher and frozen-base models |
+| `DATA_ROOT`, `TRAIN_FILE`, `VAL_FILES` | Select prepared data and override training/validation inputs |
+| `VAL_N`, `VAL_BATCH_SIZE`, `TOTAL_EPOCHS`, `TOTAL_STEPS` | Control validation sampling, batching, and training duration |
+| `PROJECT_NAME`, `EXP_NAME`, `CKPT_DIR` | Identify logs and checkpoint storage |
+| `N_GPUS`, `NNODES`, `MASTER_ADDR`, `NODE_RANK` | Configure distributed launch |
 
-## Checkpoints and resume
+GPU allocation must be compatible with rollout tensor parallelism. Multi-node
+launches require consistent code, dependencies, and accessible data/model paths;
+the head node starts Ray and waits for the full allocation.
 
-`CKPT_DIR` defaults to `<repository>/checkpoints/<EXP_NAME>`. Training saves every
-10 steps, keeps the latest three actor checkpoints, and automatically resumes
-from that directory. Use distinct names for independent runs. Increase
-`trainer.max_actor_ckpt_to_keep` for longer [evaluation sweeps](../evaluation/README.md).
-Choose persistent storage when running on an ephemeral machine; checkpoints are
-written directly to the selected directory.
-
-## Multi-node launches
-
-The inherited Ray launch path is retained. Start the same command on every node,
-with consistent `NNODES`, `N_GPUS`, and `MASTER_ADDR`, and a distinct `NODE_RANK`
-(head: 0). The head uses port 6379 and waits for the complete GPU allocation.
-Data/model/checkpoint paths must be accessible where needed; code and dependencies
-must match across nodes. Adapt process allocation to your scheduler.
+Checkpoint saving, retention, and resume are managed by the trainer. Evaluation
+reads complete checkpoints through the [evaluation interfaces](../evaluation/README.md).

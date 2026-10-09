@@ -1,4 +1,4 @@
-"""Regression checks for failures that used to produce successful-looking evaluations."""
+"""Validate evaluation inputs, output completeness, and benchmark aggregation."""
 import importlib.util
 import json
 import os

@@ -41,12 +41,13 @@ class PolicyLossConfig(BaseConfig):
         clip_cov_ub (float): Upper bound for clip-cov loss.
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
-        lambda_vals (float): Lambda coefficient for on-policy distillation (OPD/G-OPD/ExOPD).
-            When lambda_vals=1.0, uses standard OPD.
-            When lambda_vals<1.0, uses G-OPD.
-        coxopd_enabled (bool): Apply Cox-OPD weights to the reverse-KL advantage.
-        coxopd_beta (float): Cox relative-risk coefficient.
-        coxopd_p (float): Shape of the position-based baseline survival.
+        only_reverse_kl_advantages (bool): Use the negative distillation signal as the advantage.
+        lambda_vals (float): Scale the teacher correction relative to a frozen base model.
+            One gives the student-teacher log-probability difference.
+        multi_teacher_distill (bool): Select the teacher using each row's opd_teacher tag.
+        coxopd_enabled (bool): Apply detached survival weights within the reverse-KL advantage path.
+        coxopd_beta (float): Nonnegative coefficient of mismatch-dependent relative risk.
+        coxopd_p (float): Positive shape parameter of the position-based baseline survival.
     """
 
     loss_mode: str = "vanilla"

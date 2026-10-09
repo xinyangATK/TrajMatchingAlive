@@ -777,16 +777,30 @@ def compute_survival_weight_cox(
     p: float = 2.0,
     eps: float = 1e-9,
 ) -> torch.Tensor:
-    """Compute the detached Cox-OPD token weights.
+    """Compute detached, causal survival weights for response tokens.
 
     For reverse KL ``ell_t = log pi_student - log pi_teacher``:
 
     ``delta_t = 1 - exp(-relu(ell_t))``
     ``S_0(t) = 1 - (t/L)^p``
+    ``lambda_0(t) = log S_0(t-1) - log S_0(t)``
     ``H_t = sum_{k<t} lambda_0(k) * exp(beta * delta_k)``
     ``w_t = exp(-H_t)``
 
-    The exclusive prefix makes ``delta_t`` affect ``w_{t+1}`` first. Padding receives zero weight.
+    Positions are indexed from one over the L valid tokens in each response.
+    The exclusive prefix makes ``delta_t`` affect ``w_{t+1}`` first.
+    Survival probabilities and risk exponents are clamped for numerical stability.
+
+    Args:
+        reverse_kl: Token-wise distillation signal, shaped (batch, response_length).
+            May include the teacher/base-model correction used by the actor.
+        response_mask: Binary valid-token mask with the same shape.
+        beta: Nonnegative coefficient of mismatch-dependent relative risk.
+        p: Positive shape parameter of the baseline survival curve.
+        eps: Survival-probability floor in the open interval (0, 1).
+
+    Returns:
+        Detached float32 weights with the input shape; masked positions are zero.
     """
     if beta < 0 or p <= 0 or not 0 < eps < 1:
         raise ValueError("Cox-OPD requires beta >= 0, p > 0, and 0 < eps < 1")

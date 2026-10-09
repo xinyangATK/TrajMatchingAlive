@@ -1,4 +1,4 @@
-"""Run G-OPD's math, EvalPlus and LCB evaluators with isolated, checked outputs."""
+"""Run math, EvalPlus and LiveCodeBench evaluators with isolated, validated outputs."""
 import argparse
 import concurrent.futures
 from contextlib import nullcontext

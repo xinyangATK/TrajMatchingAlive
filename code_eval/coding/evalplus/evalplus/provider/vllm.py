@@ -50,11 +50,7 @@ class VllmDecoder(DecoderBase):
         else:
             self.eos += ["\n```\n"]
         self.eos = []
-        # Read from the environment rather than threading a parameter through run_codegen ->
-        # make_model -> here: this is the only line that needs it, and an unset variable reproduces
-        # vLLM's 0.9 default exactly, so the cloud job is untouched. Lowering it lets a code job share
-        # a GPU that already has another process on it, which is the difference between the two free
-        # cards this box has and none.
+        # Allow the evaluator to set the fraction of GPU memory reserved by vLLM.
         import os as _os
         self.llm = LLM(model=name, max_model_len=32768,
                        gpu_memory_utilization=float(_os.environ.get("EVALPLUS_GPU_MEM_UTIL", 0.9)),

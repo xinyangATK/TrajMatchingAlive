@@ -837,8 +837,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.ref.use_fused_kernels = use_fused_kernels
             self.ref_policy = DataParallelPPOActor(config=self.config.ref, actor_module=self.ref_module_fsdp)
 
-        # Initialize base models for corrected reward computation
-        # Actor's base model (for computing base_log_prob)
+        # Frozen actor-side model supplying base_log_prob for distillation.
         self.base_policy = None
         self._has_base_model = False
         base_model_path = self.config.model.get("base_model_path", None)
@@ -868,7 +867,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if self.rank == 0:
                 print(f"Actor base model initialized successfully from {base_model_path}")
 
-        # Ref's base model (for computing base_ref_log_prob)
+        # Frozen reference-side model; supplies the code teacher in multi-teacher routing.
         self.base_ref_policy = None
         self._has_base_ref_model = False
         ref_model_config = self.config.ref.get("model", {})
@@ -1067,8 +1066,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             data = DataProto.from_dict(tensors={"ref_log_prob": data.batch["old_log_probs"]})
             return data
         assert self._is_ref
-        # else:
-        # otherwise, the class have a standalone ref model
 
         micro_batch_size = self.config.ref.log_prob_micro_batch_size_per_gpu
         data.meta_info["micro_batch_size"] = micro_batch_size
@@ -1095,10 +1092,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="green", role="base_compute_log_prob")
     def compute_base_log_prob(self, data: DataProto):
-        """Compute log probabilities using actor's base model.
-        
-        This is used for corrected reward computation:
-        corrected_reward = old_log_prob - ref_log_prob - (base_log_prob - base_ref_log_prob)
+        """Compute frozen actor-base log probabilities for the distillation signal.
         
         Args:
             data: DataProto containing input_ids, attention_mask, position_ids, responses
@@ -1134,10 +1128,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="purple", role="base_ref_compute_log_prob")
     def compute_base_ref_log_prob(self, data: DataProto):
-        """Compute log probabilities using ref's base model.
-        
-        This is used for corrected reward computation:
-        corrected_reward = old_log_prob - ref_log_prob - (base_log_prob - base_ref_log_prob)
+        """Compute frozen reference-base log probabilities for teacher routing.
         
         Args:
             data: DataProto containing ref_input_ids, ref_attention_mask, ref_position_ids, responses
@@ -1172,7 +1163,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return output
 
     def has_base_models(self):
-        """Check if base models are available for corrected reward computation."""
+        """Check whether both frozen base-model policies are initialized."""
         return self._has_base_model and self._has_base_ref_model
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)

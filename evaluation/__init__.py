@@ -1,1 +1,1 @@
-"""Shared entry points for the original G-OPD evaluation suites."""
+"""Shared entry points for model and checkpoint evaluation."""

@@ -170,15 +170,11 @@ def prepare_critique_distillation_inputs(
     critique_temperature: float = 0.0,
     critique_top_p: float = 1.0,
 ) -> DataProto:
-    """Prepare inputs for critique distillation.
-    
-    This function:
-    1. Calls an external vLLM server to generate critiques based on (problem, solution, ground_truth)
-    2. Re-tokenizes the input as: [user: problem, assistant: solution, user: critique]
-    3. Concatenates with the original response tokens
-    
-    The resulting ref_input_ids will be used to compute ref log probs, representing
-    "what the actor model thinks about its solution after seeing the critique".
+    """Append critique-conditioned prompts to the batch for reference scoring.
+
+    An external vLLM service critiques each response against its ground truth.
+    The reference prompt contains the problem, student solution, and critique;
+    the student response tokens are appended for log-probability computation.
     
     Args:
         batch: The data batch containing:
@@ -190,9 +186,10 @@ def prepare_critique_distillation_inputs(
         critique_vllm_url: URL of the external vLLM server for critique generation
         critique_model: Model name for the critique server
         critique_prompt_template: Optional custom template for critique generation
-        apply_chat_template_kwargs: Additional kwargs for apply_chat_template
+        ref_apply_chat_template_kwargs: Additional kwargs for apply_chat_template
         max_critique_tokens: Maximum tokens for critique generation
         critique_temperature: Temperature for critique generation
+        critique_top_p: Nucleus-sampling probability for critique generation
         
     Returns:
         DataProto: Updated batch with ref_input_ids, ref_attention_mask, ref_position_ids
@@ -211,10 +208,8 @@ def prepare_critique_distillation_inputs(
     responses = batch.batch["responses"]  # (batch_size, response_length)
     response_length = responses.shape[1]
     
-    # Decode responses to text
     response_texts = []
     for i in range(batch_size):
-        # Get valid response tokens using response_mask if available
         if "response_mask" in batch.batch:
             valid_len = int(batch.batch["response_mask"][i].sum().item())
             valid_response_ids = responses[i, :valid_len]
@@ -223,13 +218,11 @@ def prepare_critique_distillation_inputs(
         response_text = tokenizer.decode(valid_response_ids, skip_special_tokens=True)
         response_texts.append(response_text)
     
-    # Extract problems from raw_prompts
     problems = []
     for i in range(batch_size):
         messages = raw_prompts[i]
         if isinstance(messages, np.ndarray):
             messages = list(messages)
-        # Extract the user's question from messages
         problem = ""
         for msg in messages:
             if isinstance(msg, dict) and msg.get("role") == "user":
@@ -237,7 +230,6 @@ def prepare_critique_distillation_inputs(
                 break
         problems.append(problem)
     
-    # Extract ground truths
     ground_truths = []
     for i in range(batch_size):
         data_item = batch[i]
@@ -246,7 +238,7 @@ def prepare_critique_distillation_inputs(
             raise ValueError(f"Ground truth not found for sample {i}")
         ground_truths.append(str(gt))
     
-    # Step 1: Generate critiques using external vLLM
+    # Generate critiques with the external vLLM service.
     print(f"Generating critiques for {batch_size} samples using {critique_vllm_url}")
     critique_client = CritiqueClient(server_url=critique_vllm_url, model=critique_model)
     
@@ -260,7 +252,6 @@ def prepare_critique_distillation_inputs(
         )
         critique_prompts.append(critique_msgs)
     
-    # Batch generate critiques
     critiques = critique_client.batch_generate_critiques(
         batch_messages=critique_prompts,
         max_tokens=max_critique_tokens,
@@ -268,12 +259,10 @@ def prepare_critique_distillation_inputs(
         top_p=critique_top_p,
     )
     
-    # Log critique generation stats
     valid_critiques = sum(1 for c in critiques if c is not None)
     print(f"Generated {valid_critiques}/{batch_size} critiques successfully")
     
-    # Step 2: Build multi-turn conversation and tokenize
-    # Format: [user: problem, assistant: solution, user: critique]
+    # Encode problem, student solution, and critique as a multi-turn reference prompt.
     ref_prompt_ids_list = []
     
     for i in range(batch_size):
@@ -281,11 +270,6 @@ def prepare_critique_distillation_inputs(
         if isinstance(messages, np.ndarray):
             messages = list(messages)
 
-        # Build multi-turn conversation
-        # Original: [{"role": "user", "content": problem}]
-        # New: [{"role": "user", "content": problem}, 
-        #       {"role": "assistant", "content": solution},
-        #       {"role": "user", "content": critique}]
         critique = critiques[i] if critiques[i] is not None else "Please review your solution."
         
         multi_turn_messages = list(messages) + [
@@ -293,7 +277,6 @@ def prepare_critique_distillation_inputs(
             {"role": "user", "content": f"Here is some external feedback for your previous solution:\n<Feedback Begin>\n{critique}\n</Feedback End>" + "\n\nPlease re-generate the solution based on the feedback.\nYou should reuse the previous reasoning steps as long as they are correct, but revise any incorrect steps based on the feedback.\nPlease directly start your new solution by following the same structure and tone as the previous solution, without mentioning any other text."},
         ]
 
-        # Apply chat template
         ref_prompt_str = tokenizer.apply_chat_template(
             multi_turn_messages,
             add_generation_prompt=True,
@@ -301,7 +284,6 @@ def prepare_critique_distillation_inputs(
             **ref_apply_chat_template_kwargs
         )
         
-        # Tokenize
         ref_prompt_output = tokenizer(
             ref_prompt_str,
             return_tensors="pt",
@@ -310,7 +292,7 @@ def prepare_critique_distillation_inputs(
         ref_prompt_ids = ref_prompt_output["input_ids"][0]
         ref_prompt_ids_list.append(ref_prompt_ids)
     
-    # Step 3: Pad prompts (left padding)
+    # Left-pad reference prompts to a shared length.
     max_prompt_len = max(len(ids) for ids in ref_prompt_ids_list)
     
     ref_prompt_ids_padded = []
@@ -334,13 +316,11 @@ def prepare_critique_distillation_inputs(
         ref_prompt_ids_padded.append(ref_prompt_ids_padded_item)
         ref_prompt_attention_mask_padded.append(attention_mask)
     
-    # Stack into tensors
     ref_prompt_ids_tensor = torch.stack(ref_prompt_ids_padded, dim=0)
     ref_prompt_attention_mask_tensor = torch.stack(ref_prompt_attention_mask_padded, dim=0)
     
-    # Step 4: Concat prompt with original responses
+    # Keep student response tokens unchanged after the reference prompt.
     ref_input_ids_tensor = torch.cat([ref_prompt_ids_tensor, responses], dim=1)
-    # Response attention mask
     if "response_mask" in batch.batch:
         response_attention_mask = batch.batch["response_mask"]
     else:
@@ -348,17 +328,12 @@ def prepare_critique_distillation_inputs(
     
     ref_attention_mask_tensor = torch.cat([ref_prompt_attention_mask_tensor, response_attention_mask], dim=1)
     
-    # Step 5: Compute position_ids
     ref_position_ids_tensor = compute_position_id_with_mask(ref_attention_mask_tensor)
     
-    # Add to batch
     batch.batch["ref_input_ids"] = ref_input_ids_tensor
     batch.batch["ref_attention_mask"] = ref_attention_mask_tensor
     batch.batch["ref_position_ids"] = ref_position_ids_tensor
 
-    # # Store critiques for debugging/logging
-    # batch.non_tensor_batch["critiques"] = np.array(critiques, dtype=object)
-    
     print(
         f"Context distillation: Generated {valid_critiques}/{batch_size} critiques. "
         f"ref_input_ids shape={ref_input_ids_tensor.shape}, "
@@ -393,7 +368,6 @@ def prepare_ref_model_inputs(
     if apply_chat_template_kwargs is None:
         apply_chat_template_kwargs = {}
     
-    # Check if raw_prompt is available
     if "raw_prompt" not in batch.non_tensor_batch:
         raise ValueError(
             "raw_prompt not found in batch.non_tensor_batch. "
@@ -405,17 +379,15 @@ def prepare_ref_model_inputs(
     responses = batch.batch["responses"]  # (batch_size, response_length)
     response_length = responses.shape[1]
     
-    # Step 1: Tokenize all prompts with ref tokenizer's chat template
+    # Encode prompts with the reference tokenizer and chat template.
     ref_prompt_ids_list = []
     
     for i in range(batch_size):
-        # Get the raw messages for this sample
         messages = raw_prompts[i]
         if not isinstance(messages, (list, np.ndarray)):
             raise TypeError(f"raw_prompt must be a list or numpy array, got {type(messages)}")
         messages = list(messages)
         
-        # Apply chat template to get the prompt string using ref tokenizer
         ref_prompt_str = ref_tokenizer.apply_chat_template(
             messages, 
             add_generation_prompt=True, 
@@ -423,7 +395,6 @@ def prepare_ref_model_inputs(
             **apply_chat_template_kwargs
         )
         
-        # Tokenize prompt
         ref_prompt_output = ref_tokenizer(
             ref_prompt_str, 
             return_tensors="pt", 
@@ -432,7 +403,7 @@ def prepare_ref_model_inputs(
         ref_prompt_ids = ref_prompt_output["input_ids"][0]
         ref_prompt_ids_list.append(ref_prompt_ids)
     
-    # Step 2: Find max prompt length and left pad all prompts
+    # Left-pad reference prompts to a shared length.
     max_prompt_len = max(len(ids) for ids in ref_prompt_ids_list)
     
     ref_prompt_ids_padded = []
@@ -443,7 +414,6 @@ def prepare_ref_model_inputs(
         pad_len = max_prompt_len - prompt_len
         
         if pad_len > 0:
-            # Left pad prompt ids
             padding = torch.full((pad_len,), ref_tokenizer.pad_token_id, dtype=ref_prompt_ids.dtype)
             ref_prompt_ids_padded_item = torch.cat([padding, ref_prompt_ids], dim=0)
             # Create attention mask: 0 for padding, 1 for real tokens
@@ -458,16 +428,12 @@ def prepare_ref_model_inputs(
         ref_prompt_ids_padded.append(ref_prompt_ids_padded_item)
         ref_prompt_attention_mask_padded.append(attention_mask)
     
-    # Stack into tensors
     ref_prompt_ids_tensor = torch.stack(ref_prompt_ids_padded, dim=0)  # (batch_size, max_prompt_len)
     ref_prompt_attention_mask_tensor = torch.stack(ref_prompt_attention_mask_padded, dim=0)  # (batch_size, max_prompt_len)
     
-    # Step 3: Concat prompt with original responses
-    # responses are already right-padded from rollout
+    # Append the right-padded student responses without re-tokenizing them.
     ref_input_ids_tensor = torch.cat([ref_prompt_ids_tensor, responses], dim=1)  # (batch_size, max_prompt_len + response_length)
     
-    # Create attention mask for responses (1 for non-padding tokens)
-    # Response attention mask should be derived from the original attention mask or response_mask
     if "response_mask" in batch.batch:
         response_attention_mask = batch.batch["response_mask"]
     else:
@@ -476,10 +442,8 @@ def prepare_ref_model_inputs(
     
     ref_attention_mask_tensor = torch.cat([ref_prompt_attention_mask_tensor, response_attention_mask], dim=1)
     
-    # Step 4: Compute position_ids
     ref_position_ids_tensor = compute_position_id_with_mask(ref_attention_mask_tensor)
     
-    # Add to batch
     batch.batch["ref_input_ids"] = ref_input_ids_tensor
     batch.batch["ref_attention_mask"] = ref_attention_mask_tensor
     batch.batch["ref_position_ids"] = ref_position_ids_tensor
@@ -501,17 +465,15 @@ def prepare_ref_model_inputs_based_on_correct_solution(
     tokenizer,
     apply_chat_template_kwargs: Optional[dict] = None,
 ) -> DataProto:
-    """Prepare ref model inputs based on correct (reference) solution.
-    
-    When the dataset contains ref_solution in extra_info, the teacher distribution
-    is the ref model seeing the ref solution as context before evaluating student rollouts.
-    
-    Format: [user: problem, assistant: ref_solution, user: problem] + student response
+    """Prepare reference inputs conditioned on extra_info.ref_solution.
+
+    The problem and reference solution are combined in one user message.
+    Left-padded prompt tokens are followed by the student response tokens;
+    reference input IDs, attention masks, and position IDs are added to the batch.
     """
     if apply_chat_template_kwargs is None:
         apply_chat_template_kwargs = {}
     
-    # Check if raw_prompt is available
     if "raw_prompt" not in batch.non_tensor_batch:
         raise ValueError(
             "raw_prompt not found in batch.non_tensor_batch. "
@@ -534,13 +496,11 @@ def prepare_ref_model_inputs_based_on_correct_solution(
     responses = batch.batch["responses"]  # (batch_size, response_length)
     response_length = responses.shape[1]
 
-    # Extract problems from raw_prompts
     problems = []
     for i in range(batch_size):
         messages = raw_prompts[i]
         if isinstance(messages, np.ndarray):
             messages = list(messages)
-        # Extract the user's question from messages
         problem = ""
         for msg in messages:
             if isinstance(msg, dict) and msg.get("role") == "user":
@@ -555,24 +515,12 @@ def prepare_ref_model_inputs_based_on_correct_solution(
         if isinstance(messages, np.ndarray):
             messages = list(messages)
         
-        # Build multi-turn conversation
-        # Original: [{"role": "user", "content": problem}]
-        # New: [{"role": "user", "content": problem}, 
-        #       {"role": "assistant", "content": solution},
-        #       {"role": "user", "content": critique}]
-        # multi_turn_messages = [
-        #     {"role": "user", "content": problems[i]},
-        #     {"role": "assistant", "content": ref_solutions[i]},
-        #     {"role": "user", "content": problems[i]},
-        # ]
-
-        # still single-turn conversation
+        # Condition the reference model on the problem and supplied solution.
         current_user_prompt = problems[i] + "\n\nHere is a reference solution:\n" + ref_solutions[i] + "\n\nAfter understanding the reference solution, please try to solve this problem using your own approach below."
         multi_turn_messages = [
             {"role": "user", "content": current_user_prompt},
         ]
 
-        # Apply chat template
         ref_prompt_str = tokenizer.apply_chat_template(
             multi_turn_messages,
             add_generation_prompt=True,
@@ -580,10 +528,6 @@ def prepare_ref_model_inputs_based_on_correct_solution(
             **apply_chat_template_kwargs
         )
 
-        # # fix tokenizer issue of Qwen3-30B-A3B-Thinking-2507
-        # ref_prompt_str = ref_prompt_str.strip("<think>\n") # optional
-
-        # Tokenize
         ref_prompt_output = tokenizer(
             ref_prompt_str,
             return_tensors="pt",
@@ -592,7 +536,7 @@ def prepare_ref_model_inputs_based_on_correct_solution(
         ref_prompt_ids = ref_prompt_output["input_ids"][0]
         ref_prompt_ids_list.append(ref_prompt_ids)
     
-    # Step 3: Pad prompts (left padding)
+    # Left-pad reference prompts to a shared length.
     max_prompt_len = max(len(ids) for ids in ref_prompt_ids_list)
     
     ref_prompt_ids_padded = []
@@ -616,13 +560,11 @@ def prepare_ref_model_inputs_based_on_correct_solution(
         ref_prompt_ids_padded.append(ref_prompt_ids_padded_item)
         ref_prompt_attention_mask_padded.append(attention_mask)
     
-    # Stack into tensors
     ref_prompt_ids_tensor = torch.stack(ref_prompt_ids_padded, dim=0)
     ref_prompt_attention_mask_tensor = torch.stack(ref_prompt_attention_mask_padded, dim=0)
     
-    # Step 4: Concat prompt with original responses
+    # Keep student response tokens unchanged after the reference prompt.
     ref_input_ids_tensor = torch.cat([ref_prompt_ids_tensor, responses], dim=1)
-    # Response attention mask
     if "response_mask" in batch.batch:
         response_attention_mask = batch.batch["response_mask"]
     else:
@@ -630,10 +572,8 @@ def prepare_ref_model_inputs_based_on_correct_solution(
     
     ref_attention_mask_tensor = torch.cat([ref_prompt_attention_mask_tensor, response_attention_mask], dim=1)
     
-    # Step 5: Compute position_ids
     ref_position_ids_tensor = compute_position_id_with_mask(ref_attention_mask_tensor)
     
-    # Add to batch
     batch.batch["ref_input_ids"] = ref_input_ids_tensor
     batch.batch["ref_attention_mask"] = ref_attention_mask_tensor
     batch.batch["ref_position_ids"] = ref_position_ids_tensor

@@ -402,28 +402,25 @@ class DataParallelPPOActor(BasePPOActor):
         ]
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
-        # Include pre-computed IS weights if present in batch
-        # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
+        # Carry trainer-computed importance weights into the policy update.
         if "rollout_is_weights" in data.batch.keys():
             select_keys.append("rollout_is_weights")
         # Include rollout_log_probs for computing rollout_corr metrics in bypass mode
         if "rollout_log_probs" in data.batch.keys():
             select_keys.append("rollout_log_probs")
-        # Include base model log probs for corrected reward computation
-        # These are computed when actor_rollout_ref.model.base_model_path and
-        # actor_rollout_ref.ref.model.base_model_path are both specified
+        # Frozen-model log probabilities support teacher routing and base correction.
         if "base_log_prob" in data.batch.keys():
             select_keys.append("base_log_prob")
         if "base_ref_log_prob" in data.batch.keys():
             select_keys.append("base_ref_log_prob")
-        # Include ref_log_prob for only_reverse_kl_advantages mode
+        # Distillation requires teacher log probabilities even without a KL loss.
         if self.config.policy_loss.only_reverse_kl_advantages and "ref_log_prob" in data.batch.keys():
             if "ref_log_prob" not in select_keys:
                 select_keys.append("ref_log_prob")
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         non_tensor_select_keys = ["multi_modal_inputs"] if has_multi_modal_inputs else []
-        # Include opd_teacher for multi-teacher distillation
+        # Preserve per-row teacher routing through minibatch selection.
         if "opd_teacher" in data.non_tensor_batch.keys():
             non_tensor_select_keys.append("opd_teacher")
 
@@ -485,15 +482,11 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     # vanilla -> verl.trainer.ppo.core_algos.compute_policy_loss_vanilla
 
-                    # Extract pre-computed rollout correction weights if present
-                    # Weights are computed centrally in trainer and added when algorithm.rollout_is=True
                     rollout_is_weights = model_inputs.get("rollout_is_weights", None)
 
-                    # only use reverse KL for advantages if only_reverse_kl_advantages is True
                     if self.config.policy_loss.only_reverse_kl_advantages:
-                        # Corrected reverse KL with base model normalization if base log probs are available
-                        # Formula: (log_prob_actor - log_prob_ref) - (log_prob_actor_base - log_prob_ref_base)
-                        # This removes the base model bias from both actor and ref models
+                        # ell = log pi_student - log pi_base - lambda * (log pi_teacher - log pi_base).
+                        # At lambda=1 this reduces to log pi_student - log pi_teacher.
                         if "base_log_prob" in model_inputs and "base_ref_log_prob" in model_inputs:
                             lambda_vals = self.config.policy_loss.lambda_vals
 
@@ -532,7 +525,7 @@ class DataParallelPPOActor(BasePPOActor):
                         else:
                             # Standard reverse KL: log(π_actor / π_ref) = log_prob_actor - log_prob_ref
                             reverse_kl = old_log_prob - model_inputs["ref_log_prob"]
-                        # Cox-OPD uses a detached causal survival weight on the OPD advantage.
+                        # Apply detached survival weights after teacher selection and base correction.
                         if self.config.policy_loss.coxopd_enabled:
                             cox_weight = compute_survival_weight_cox(
                                 reverse_kl,

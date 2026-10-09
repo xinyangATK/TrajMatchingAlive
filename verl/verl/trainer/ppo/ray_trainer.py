@@ -1253,21 +1253,17 @@ class RayPPOTrainer:
                                     ref_log_prob = self.actor_rollout_wg.compute_ref_log_prob(batch)
                                 batch = batch.union(ref_log_prob)
 
-                    # Compute base model log probs for corrected reward computation
-                    # This computes: base_log_prob from actor's base model (using input_ids)
-                    # and base_ref_log_prob from ref's base model (using ref_input_ids)
+                    # Collect frozen-model log probabilities for distillation and teacher routing.
                     if self.use_base_models:
                         with marked_timer("base_log_probs", timing_raw, color="green"):
-                            # First compute base_ref_log_prob using ref's base model
-                            # This uses ref_input_ids which may be present in batch
+                            # Use reference prompts when available for the reference-side model.
                             if not self.ref_in_actor:
                                 base_ref_log_prob = self.ref_policy_wg.compute_base_ref_log_prob(batch)
                             else:
                                 base_ref_log_prob = self.actor_rollout_wg.compute_base_ref_log_prob(batch)
                             batch = batch.union(base_ref_log_prob)
                             
-                            # Now compute base_log_prob using actor's base model with input_ids
-                            # We need to temporarily remove ref_input_ids to ensure compute_log_prob uses input_ids
+                            # Remove reference tensors temporarily so the actor base uses student prompts.
                             ref_input_tensors = {}
                             if "ref_input_ids" in batch.batch:
                                 ref_input_tensors["ref_input_ids"] = batch.batch.pop("ref_input_ids")
@@ -1276,7 +1272,6 @@ class RayPPOTrainer:
                             if "ref_position_ids" in batch.batch:
                                 ref_input_tensors["ref_position_ids"] = batch.batch.pop("ref_position_ids")
                             
-                            # Compute base_log_prob using actor's base model with input_ids
                             base_log_prob = self.actor_rollout_wg.compute_base_log_prob(batch)
                             batch = batch.union(base_log_prob)
                             
