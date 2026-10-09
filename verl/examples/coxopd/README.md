@@ -1,6 +1,6 @@
 <div align="center">
 
-# Survival-Weighted Distillation
+# Cox-OPD Training
 
 **Training launcher guide · Trajectory Matching While Alive**
 
@@ -10,7 +10,9 @@
 
 ---
 
-These launchers connect prepared training data to the survival-weighted actor update. Both paths generate student responses, compute frozen teacher log probabilities, apply causal survival weights, and save FSDP actor checkpoints.
+Cox-OPD gives teacher matching a latent lifetime within each student rollout. Marginalizing that lifetime produces token weights that combine a depth prior with accumulated student–teacher deviations. The full response is generated; the weights determine its distillation credit.
+
+Both launchers sample student responses, score them with frozen teachers, apply detached survival weights, and save FSDP actor checkpoints. Weight computation uses the existing token scores and realized response lengths, with no additional teacher continuations, outcome labels, or lifetime samples. See the [method overview](../../../README.md#method) for the research motivation and the [algorithm reference](../../../docs/PIPELINE.md#matching-lifetime) for the lifetime model.
 
 **Run every command in this guide from the repository root.** Complete the [installation and data preparation](../../../README.md#quick-start) first.
 
@@ -117,16 +119,18 @@ Use environment variables for paths checked by the shell launcher, especially `T
 
 ### Survival weighting
 
-Both launchers enable `only_reverse_kl_advantages`. Within that path, survival weighting changes the advantage to `A_t = -w_t * ell_t`.
+Both launchers enable `only_reverse_kl_advantages`. Within that path, survival weighting changes the advantage to `A_t = -stop_gradient(w_t) * ell_t`. At a fixed realized length, the weight of token `t` depends on deviations before `t`; its own deviation first changes the weight of token `t + 1`.
 
 | Environment variable | Launcher default | Meaning |
 | :--- | :--- | :--- |
 | `COXOPD_ENABLED` | `true` | Apply detached survival weights; `false` uses the unweighted distillation advantage |
-| `COXOPD_BETA` | `3.0` | Nonnegative coefficient of mismatch-dependent relative risk |
-| `COXOPD_P` | `2.0` | Positive shape parameter of the position-based baseline survival |
+| `COXOPD_BETA` | `3.0` | Nonnegative sensitivity to deviation in the Cox risk multiplier |
+| `COXOPD_P` | `2.0` | Positive depth-prior shape; larger values shift baseline risk toward later tokens |
 | `LAMBDA_VALS` | `1.0` | Multi-teacher correction coefficient relative to the frozen base model |
 
 These map to `actor_rollout_ref.actor.policy_loss.{coxopd_enabled,coxopd_beta,coxopd_p,lambda_vals}`. `LAMBDA_VALS` is read by the multi-teacher launcher.
+
+**Depth prior and uniform credit are different modes.** Setting `COXOPD_BETA=0` retains `w_t = 1 - ((t - 1) / L)^p` on valid tokens, up to numerical clamps. Use `COXOPD_ENABLED=false` for unweighted distillation. The implementation accepts `p > 0`; the paper's Cox construction uses `p >= 1`.
 
 For standard distillation, `ell_t = log pi_student - log pi_teacher`. With base-model correction, it becomes:
 

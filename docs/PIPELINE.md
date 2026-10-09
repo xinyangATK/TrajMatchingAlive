@@ -2,7 +2,26 @@
 
 [Project home](../README.md) · [Training launchers](../verl/examples/coxopd/README.md) · [Evaluation guide](../evaluation/README.md)
 
-This reference follows a training batch from student rollout to policy update, then connects the saved actor to inference and evaluation. Operational commands and environment variables are maintained in the [launcher guide](../verl/examples/coxopd/README.md).
+This reference connects the latent matching lifetime to the Cox-OPD actor update, then follows the trained student through export, inference, and evaluation. Operational commands and environment variables are maintained in the [launcher guide](../verl/examples/coxopd/README.md).
+
+## Matching lifetime
+
+Teacher predictions are available throughout a student rollout, while teacher recoverability—the ability to complete the task from a student prefix—can vary along it. This motivates a latent lifetime for matching within the complete generated response.
+
+For a realized trajectory $y$ of length $L$, let $h_k$ be the conditional probability that matching ends after token $k$, given that it reaches that token. The probability that matching reaches token $t$ is:
+
+$$
+w_t = \Pr(\tau \ge t \mid y) = \prod_{k<t}(1-h_k).
+$$
+
+Marginalizing the lifetime gives the identity
+
+$$
+\mathbb{E}_{\tau}\!\left[\sum_{t=1}^{\tau} a_t \;\middle|\; y\right]
+= \sum_{t=1}^{L} w_t a_t.
+$$
+
+This turns a latent stopping process into smooth training credit without sampling $\tau$ or truncating generation. Cox-OPD instantiates the hazard using token scores and realized response length. Recoverability motivates the model; computing its weights requires no additional teacher continuations or outcome labels. Setting every hazard to zero gives uniform weights, the vanilla OPD credit rule.
 
 ## Training data flow
 
@@ -19,32 +38,46 @@ The launchers enable `actor_rollout_ref.actor.policy_loss.only_reverse_kl_advant
 
 ## Survival-weighted advantage
 
-For valid response positions indexed from one to `L`, the standard distillation signal is:
+For valid response positions indexed from one to `L`, let $\pi_0$ denote the rollout student and $\pi_T$ the frozen teacher. The standard distillation signal is:
 
 $$
-\ell_t = \log\pi_{\mathrm{student}}(y_t\mid x,y_{<t})
-       - \log\pi_{\mathrm{teacher}}(y_t\mid x,y_{<t}).
+\ell_t = \log\pi_0(y_t\mid x,y_{<t})
+       - \log\pi_T(y_t\mid x,y_{<t}).
 $$
 
-The survival weights are constructed as follows:
+The bounded deviation `delta_t` measures the fraction of the student's sampled-token probability that the teacher does not cover. It is zero when the teacher assigns at least as much probability to that token. A depth-dependent baseline supplies prior risk even at zero deviation.
+
+The baseline survival, hazard rate, discrete stopping probability, and weighted advantage are:
 
 ```text
 delta_t     = 1 - exp(-max(ell_t, 0))
 S_0(t)      = 1 - (t / L)^p
 lambda_0(t) = log S_0(t - 1) - log S_0(t)
-H_t         = sum_{k < t} lambda_0(k) * exp(beta * delta_k)
+lambda_t    = lambda_0(t) * exp(beta * delta_t)
+h_t         = 1 - exp(-lambda_t)
+H_t         = sum_{k < t} lambda_k
 w_t         = exp(-H_t)
-A_t         = -w_t * ell_t
+A_t         = -stop_gradient(w_t) * ell_t
 ```
+
+Only hazards at positions `k < t` enter `w_t`. In the ideal construction, the lifetime ends by `L`; the singular endpoint `S_0(L) = 0` is never needed to weight a valid token. The tensor implementation clamps survival probabilities when evaluating the full padded response.
 
 `compute_survival_weight_cox` accepts the signal and a binary response mask, both shaped `(batch, response_length)`. It returns detached float32 weights of the same shape.
 
-- **Causality:** the exclusive prefix sum uses only earlier mismatch terms. Token `t` first affects the weight of token `t + 1`.
+- **Prefix dependence:** conditional on the realized response length, the exclusive sum uses only earlier mismatch terms. Token `t` first affects the weight of token `t + 1`; the first valid token has weight one.
 - **Masking:** positions count valid response tokens. Padding has zero weight.
 - **Numerical stability:** the implementation clamps survival probabilities and relative-risk exponents.
 - **Gradients:** weights are computed under `torch.no_grad()` from a detached signal.
 
-`beta` must be nonnegative, `p` positive, and the numerical survival floor `eps` strictly between zero and one. Disabling `coxopd_enabled` leaves the advantage as `-ell_t`. The flag is effective within the reverse-KL advantage path.
+`beta` controls how strongly deviation scales the baseline hazard. `p` shapes the depth prior; larger values shift baseline risk toward later tokens. At fixed length and parameters, smaller deviations cannot reduce survival weights. As deviations vanish, the weights approach the baseline profile `S_0(t - 1)`.
+
+| Configuration | Credit rule |
+| :--- | :--- |
+| `coxopd_enabled=true`, `beta > 0` | Depth prior adjusted by accumulated prefix deviations |
+| `coxopd_enabled=true`, `beta = 0` | Depth prior only: `w_t = S_0(t - 1)` |
+| `coxopd_enabled=false` | Uniform valid-token credit: `A_t = -ell_t` |
+
+The implementation accepts nonnegative `beta`, positive `p`, and a numerical survival floor `eps` strictly between zero and one. The paper's Cox construction and its length-uniform sensitivity bound use `p >= 1`. The enable flag applies within the reverse-KL advantage path. Baseline identities hold up to the implementation's numerical clamps.
 
 ## Teacher routing and base correction
 
@@ -63,6 +96,8 @@ ell_t = log pi_student - log pi_base
 ```
 
 For `lambda_vals = 1`, the signal reduces to the student-teacher difference. Teacher selection and base correction happen **before** survival weighting. The weight function therefore receives whichever distillation signal the actor has constructed.
+
+The sampled-token probability-ratio interpretation above applies to standard distillation. With a non-unit correction coefficient, `delta_t` is computed from the corrected signal instead.
 
 Custom mixed data must provide valid routing tags; the prepared-data downloader validates them. The actor's fallback for missing tags uses the primary reference distribution, so tags are essential for the intended per-row routing.
 

@@ -2,11 +2,11 @@
 
 # Trajectory Matching While Alive
 
-**Matching While Alive: A Survival View of On-Policy Trajectory Distillation**
+**A survival view of on-policy trajectory distillation**
 
-Causal survival weighting for learning from student-generated trajectories.
+Give teacher matching a latent lifetime. Let survival shape training credit.
 
-[Overview](#overview) · [Quick start](#quick-start) · [Training](#training) · [Inference](#inference) · [Evaluation](#evaluation) · [Documentation](#documentation)
+[Method](#method) · [Quick start](#quick-start) · [Training](#training) · [Inference](#inference) · [Evaluation](#evaluation) · [Citation](#citation)
 
 </div>
 
@@ -14,36 +14,54 @@ Causal survival weighting for learning from student-generated trajectories.
 
 ## Overview
 
-Trajectory Matching While Alive weights each token's distillation advantage by the survival of its preceding response prefix. The student generates a response, a frozen teacher scores its tokens, and the actor applies a detached survival weight before the policy update.
+On-policy distillation queries a teacher along the student's own rollouts, aligning supervision with the contexts the student visits during generation. The teacher can score every prefix, but its ability to complete the task from those prefixes can change as the trajectory unfolds.
+
+**A rollout can outlive its matching lifetime.** We model teacher matching as a process with a latent lifetime and marginalize that lifetime into smooth token weights. The student still generates the full response; survival determines how much distillation credit each token receives.
+
+This repository implements **Cox-OPD**, which combines a depth-dependent survival prior with observed student–teacher deviation. It supports single-teacher and per-row multi-teacher training, student export and inference, and math/code evaluation on the bundled [verl](verl/) stack.
+
+## Method
+
+### From a latent lifetime to token credit
+
+Let $\tau$ be the last token within the matching lifetime on a realized rollout $y$ of length $L$. Token $t$ is included with probability $w_t = \Pr(\tau \ge t \mid y)$. For any token contributions $a_t$:
 
 $$
-A_t = -w_t\,\ell_t, \qquad
-\ell_t = \log\pi_{\mathrm{student}}(y_t\mid x,y_{<t}) - \log\pi_{\mathrm{teacher}}(y_t\mid x,y_{<t}).
+\mathbb{E}_{\tau}\!\left[\sum_{t=1}^{\tau} a_t \;\middle|\; y\right]
+= \sum_{t=1}^{L} w_t a_t.
 $$
 
-The weight is **causal**: a token's mismatch affects subsequent weights. Padding receives zero weight, and gradients do not flow through the weights. See the [algorithm reference](docs/PIPELINE.md#survival-weighted-advantage) for the hazard construction and base-model correction.
+The weighted objective follows directly from marginalizing the lifetime. Computing it requires no lifetime samples or hard truncation of the rollout.
 
-| Capability | Implementation |
+### Cox-OPD: depth, deviation, and survival
+
+For standard distillation, the rollout student $\pi_0$ and frozen teacher $\pi_T$ provide a sampled-token log ratio and a bounded deviation signal:
+
+$$
+\begin{aligned}
+\ell_t &= \log\pi_0(y_t\mid x,y_{<t}) - \log\pi_T(y_t\mid x,y_{<t}), \\
+\delta_t &= 1 - \exp\!\bigl(-\max(\ell_t,0)\bigr).
+\end{aligned}
+$$
+
+The deviation measures the fraction of the student's probability at the sampled token that the teacher does not cover. A depth prior $S_0(t)=1-(t/L)^p$ supplies baseline risk, and the Cox multiplier $e^{\beta\delta_t}$ increases risk with local deviation. Earlier risk accumulates into the current token's survival:
+
+$$
+\begin{aligned}
+w_t &= \exp\!\left[-\sum_{k<t}\lambda_0(k)\,e^{\beta\delta_k}\right], \\
+\widehat A_t &= -\operatorname{sg}(w_t)\,\ell_t.
+\end{aligned}
+$$
+
+Here $\lambda_0(k)$ is the increment in baseline cumulative hazard, and $\operatorname{sg}$ holds the weight fixed during the policy update. The [algorithm reference](docs/PIPELINE.md#survival-weighted-advantage) gives the complete construction, masking rules, and base-model correction.
+
+| Property | Practical meaning |
 | :--- | :--- |
-| Single-teacher training | Score student responses with one math or code teacher |
-| Multi-teacher training | Route each row to its teacher using `extra_info.opd_teacher` |
-| Student inference | Export FSDP actor weights to Hugging Face format and generate with vLLM |
-| Model and checkpoint evaluation | Run math, EvalPlus, and optional LiveCodeBench benchmarks with validated outputs |
+| Prefix-dependent credit | At a fixed realized length, token $t$'s weight uses deviations at positions before $t$; its own deviation first affects token $t+1$ |
+| No extra teacher continuations | Weights use existing token scores and response lengths; they require neither recoverability probes nor outcome labels |
+| Separate matching and generation | Survival changes training credit; inference and benchmark evaluation use the student alone |
 
-### End-to-end flow
-
-```mermaid
-flowchart TD
-    D[Prepare and validate data] --> T[Student rollout and teacher scoring]
-    T --> W[Survival-weighted policy update]
-    W --> T
-    W --> C[Save FSDP actor checkpoint]
-    C --> H[Export Hugging Face model]
-    H --> I[Student-only inference]
-    C --> E[Merge and evaluate benchmarks]
-```
-
-Teacher scoring and survival weighting are training operations. Generation and benchmark evaluation use the student model alone.
+**Parameter interpretation.** $\beta$ controls sensitivity to deviation; $p$ shapes the depth prior, with larger values shifting baseline risk toward later tokens. Setting $\beta=0$ retains the depth prior, $w_t=S_0(t-1)$. To use uniform distillation credit, set `COXOPD_ENABLED=false`.
 
 ## Quick start
 
@@ -124,7 +142,7 @@ EXP_NAME=multi_teacher bash scripts/train_multi_teacher.sh
 | :--- | :--- |
 | `STUDENT_MODEL`, `TEACHER_MODEL` | Select the student and single teacher |
 | `MATH_TEACHER_MODEL`, `CODE_TEACHER_MODEL`, `BASE_MODEL` | Select the multi-teacher models and frozen base |
-| `COXOPD_ENABLED`, `COXOPD_BETA`, `COXOPD_P` | Enable survival weighting and control its risk and shape |
+| `COXOPD_ENABLED`, `COXOPD_BETA`, `COXOPD_P` | Enable survival weighting, set deviation sensitivity, and shape the depth prior |
 | `TRAIN_FILE`, `VAL_FILES` | Override prepared training and validation files |
 | `EXP_NAME`, `CKPT_DIR` | Name the run and choose checkpoint storage |
 
@@ -214,7 +232,7 @@ Results are written under `eval_<hash>/` with a manifest, aggregate summary, per
 | Guide | Contents |
 | :--- | :--- |
 | [Training launchers](verl/examples/coxopd/README.md) | Launch modes, data contract, parameters, resources, resume, and distributed execution |
-| [Algorithm and pipeline](docs/PIPELINE.md) | Survival-weight equations, tensor flow, teacher routing, and source map |
+| [Algorithm and pipeline](docs/PIPELINE.md) | Matching lifetime, Cox survival weights, tensor flow, teacher routing, and source map |
 | [Evaluation](evaluation/README.md) | Model/checkpoint inputs, benchmark generation and scoring, sweeps, outputs, and caching |
 
 <details>
@@ -234,6 +252,22 @@ TrajMatchingAlive/
 ```
 
 </details>
+
+## Citation
+
+If you use this work, please cite:
+
+```bibtex
+@misc{liu2026matchingwhilealive,
+  title  = {Matching While Alive: A Survival View of
+            On-Policy Trajectory Distillation},
+  author = {Liu, Xinyang and Wen, Tiansheng and Yang, Zhengyuan
+            and Wang, Zhendong and Wang, Lijuan and Li, Pan
+            and Zhou, Mingyuan},
+  year   = {2026},
+  note   = {Preprint}
+}
+```
 
 ## Acknowledgments and licenses
 
