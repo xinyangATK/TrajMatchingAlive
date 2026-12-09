@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/readme-header.svg" alt="Trajectory Matching While Alive — Cox-OPD. A survival view of on-policy trajectory distillation." width="1000">
+  <img src="docs/assets/readme-header.svg" alt="Trajectory Matching While Alive. A survival view of on-policy trajectory distillation. Xinyang Liu (1,3), Tiansheng Wen (2), Zhengyuan Yang (3), Zhendong Wang (3), Lijuan Wang (3), Pan Li (2), Mingyuan Zhou (1,3). 1 University of Texas at Austin; 2 Georgia Institute of Technology; 3 Microsoft." width="1000">
 </p>
 
 <p align="center">
