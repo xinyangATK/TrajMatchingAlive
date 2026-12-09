@@ -150,8 +150,8 @@ EXP_NAME=multi_teacher_distributed bash scripts/train_multi_teacher.sh
 
 Replace `<head-address>` with the reachable head-node address. Rank zero starts Ray on port **6379**, waits for the full GPU allocation, and launches training; the other nodes join as workers.
 
-## Inference and evaluation
+## Evaluation
 
-Follow [student export and generation](../../../README.md#inference) to create and use a Hugging Face model. For checkpoint evaluation, `scripts/evaluate.sh --checkpoint-root` performs the merge automatically; use `--model` for an existing export and `scripts/evaluate_checkpoints.sh` for multiple steps.
+Follow the [evaluation quick start](../../../README.md#evaluation) to evaluate a saved student checkpoint. `scripts/evaluate.sh --checkpoint-root` merges it automatically; use `--model` for an existing Hugging Face model and `scripts/evaluate_checkpoints.sh` for multiple steps.
 
-Inference and evaluation use the student alone. See the [evaluation guide](../../../evaluation/README.md) for complete commands, benchmark selection, sampling, GPU allocation, and outputs. In-training validation has separate sampling and scheduling controls.
+Evaluation uses the student alone. See the [evaluation guide](../../../evaluation/README.md) for benchmark selection, sampling, GPU allocation, and outputs. In-training validation has separate sampling and scheduling controls.

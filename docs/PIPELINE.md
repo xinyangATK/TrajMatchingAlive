@@ -119,7 +119,7 @@ An FSDP checkpoint stores actor shards plus training state. The model merger rea
 
 The unified evaluator accepts either an exported model or a checkpoint root. For checkpoints, it validates the required files, merges into a cache, generates benchmark responses, scores them, and verifies completion. Teacher models and survival weights are used during training only.
 
-Use the [inference walkthrough](../README.md#inference) for export and generation, or the [evaluation guide](../evaluation/README.md) for checkpoint evaluation and sweeps.
+Use the [evaluation quick start](../README.md#evaluation) for a saved checkpoint, or the [evaluation guide](../evaluation/README.md) for model inputs and checkpoint sweeps.
 
 ## Implementation map
 

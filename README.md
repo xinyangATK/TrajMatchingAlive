@@ -1,12 +1,58 @@
-<div align="center">
+<p align="center">
+  <img src="docs/assets/readme-header.svg" alt="Trajectory Matching While Alive — Cox-OPD. A survival view of on-policy trajectory distillation." width="1000">
+</p>
 
-# Trajectory Matching While Alive
+<p align="center">
+  <strong>
+    <a href="https://xinyangatk.github.io/blog/trajectory-matching-while-alive/">Project page</a> &nbsp;·&nbsp;
+    <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+    <a href="#training">Training</a> &nbsp;·&nbsp;
+    <a href="#evaluation">Evaluation</a>
+  </strong>
+</p>
 
-Cox-OPD training, student inference, and math/code evaluation with verl.
+## Generate the trajectory. Match while alive.
 
-[Quick start](#quick-start) · [Training](#training) · [Inference](#inference) · [Evaluation](#evaluation) · [Documentation](#documentation)
+The student keeps generating. Teacher matching has a **latent lifetime**, whose survival probability determines each token’s training credit. **Cox-OPD** makes this practical with prefix depth and cached student–teacher log probabilities, without additional teacher continuations.
 
-</div>
+<p align="center">
+  <a href="https://xinyangatk.github.io/blog/trajectory-matching-while-alive/">
+    <picture>
+      <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/matching-demo.png">
+      <img src="docs/assets/matching-demo.gif" alt="Conceptual animation. Student tokens continue beyond a possible latent break. A smooth survival curve assigns decreasing training credit along the trajectory." width="1000">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><sub>Conceptual illustration · The break is latent, not an observed event · No lifetime sampling is required</sub></p>
+
+### From local deviation to training credit
+
+1. **Generate and score** student trajectories with the frozen rollout student and teacher.
+2. **Model the hazard** using a depth prior scaled by local student–teacher deviation.
+3. **Accumulate past risk** into survival weights, then apply them to the token advantages.
+
+$$
+\lambda_t=\lambda_0(t)e^{\beta\delta_t},
+\qquad w_t=\exp\!\left(-\sum_{k<t}\lambda_k\right),
+\qquad \widehat A_t=-\operatorname{sg}[w_t]\,\ell_t.
+$$
+
+Here $\ell_t=\log\pi_0(y_t\mid s_t)-\log\pi_T(y_t\mid s_t)$ and $\delta_t=(1-e^{-\ell_t})^+$. The weight uses **only earlier tokens** and is held fixed during the policy update. See the [method walkthrough](https://xinyangatk.github.io/blog/trajectory-matching-while-alive/#cox) for the lifetime prior and hazard construction.
+
+## Selected results
+
+**Qwen3 students · Qwen3-30B-A3B-Instruct-2507 teacher**
+
+| Student | OPD | IW-OPD | **Cox-OPD** | **Gain over OPD** |
+| :--- | :---: | :---: | :---: | :---: |
+| **4B** | 57.26 | 57.84 | **59.08** | **+1.82** |
+| **1.7B** | 39.14 | 38.71 | **40.57** | **+1.43** |
+| **0.6B** | 22.04 | 21.94 | **22.79** | **+0.75** |
+
+Six-benchmark averages (%) from the paper, covering AIME24/25/26, HMMT25, HumanEval+, and MBPP+. Math uses mean@32 and code uses pass@1 from four samples. Gains are in percentage points. [Full benchmark results →](https://xinyangatk.github.io/blog/trajectory-matching-while-alive/#evidence)
+
+With a Qwen3-4B student and Qwen3-4B RL-Math/RL-Code teachers, Cox-OPD also improves OPD’s math average from 57.54 to **58.65** and code average from 62.87 to **63.51**. The multi-teacher code average additionally includes LiveCodeBench.
 
 ## Quick start
 
@@ -58,51 +104,6 @@ The launchers sample student responses, score them with frozen teachers, apply s
 
 See the [training guide](verl/examples/coxopd/README.md) for custom data, weighting controls, GPU overrides, resume options, and multi-node launch commands.
 
-## Inference
-
-### 1. Export the student
-
-Merge the latest FSDP actor checkpoint into a Hugging Face model:
-
-```bash
-export CKPT_ROOT="$PWD/checkpoints/single_math"
-export STEP=$(cat "$CKPT_ROOT/latest_checkpointed_iteration.txt")
-export MODEL_PATH="$PWD/exports/single_math_step_${STEP}"
-
-python3 -m verl.model_merger merge \
-  --backend fsdp \
-  --local_dir "$CKPT_ROOT/global_step_${STEP}/actor" \
-  --target_dir "$MODEL_PATH"
-```
-
-Set `STEP` explicitly to select another saved step. The export contains model weights, configuration, and tokenizer files; keep the original checkpoint for training resume.
-
-### 2. Generate a response
-
-Inference uses the exported student alone. This example follows the launchers' non-thinking chat-template convention:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 - <<'PY'
-import os
-from transformers import AutoTokenizer
-from vllm import LLM, SamplingParams
-
-model_path = os.environ["MODEL_PATH"]
-tokenizer = AutoTokenizer.from_pretrained(model_path)
-prompt = tokenizer.apply_chat_template(
-    [{"role": "user", "content": "Explain why the sum of two even integers is even."}],
-    tokenize=False,
-    add_generation_prompt=True,
-    enable_thinking=False,
-)
-llm = LLM(model=model_path, tensor_parallel_size=1)
-outputs = llm.generate([prompt], SamplingParams(temperature=0.0, max_tokens=512))
-print(outputs[0].outputs[0].text)
-PY
-```
-
-The model and generation cache must fit on one GPU. For larger models, adjust visible GPUs and `tensor_parallel_size` together. Adapt the chat template when using another model family.
-
 ## Evaluation
 
 Evaluate the latest saved checkpoint; the evaluator merges it automatically, generates responses, scores them, and checks output completeness:
@@ -114,20 +115,12 @@ bash scripts/evaluate.sh \
   --out eval_outputs/single_math
 ```
 
-- Add `--step N` for a specific saved step, or replace `--checkpoint-root checkpoints/single_math` with `--model "$MODEL_PATH"` to evaluate an exported model.
+- Add `--step N` for a specific saved step, or replace `--checkpoint-root checkpoints/single_math` with `--model /path/to/huggingface-model` to evaluate an exported model.
 - Math and EvalPlus run by default. Select benchmarks with `--suites`; LiveCodeBench is opt-in via `--suites lcb`, with `--download-lcb` to fetch missing data.
 - Results live under `eval_outputs/single_math/eval_<hash>/`, including `summary.json`, per-problem outputs, and logs. Use `scripts/evaluate_checkpoints.sh` to evaluate multiple saved steps.
 
 The example uses one GPU; ensure the model and evaluation batches fit. Code scoring executes generated programs, so run it in an isolated environment. See the [evaluation guide](evaluation/README.md) for benchmark identifiers, sampling, GPU allocation, and resume behavior.
 
-## Documentation
+---
 
-| Guide | Contents |
-| :--- | :--- |
-| [Training launchers](verl/examples/coxopd/README.md) | Models, data, parameters, resources, checkpoints, and multi-node execution |
-| [Evaluation](evaluation/README.md) | Benchmarks, sampling, checkpoint sweeps, outputs, and caching |
-| [Implementation reference](docs/PIPELINE.md) | Actor update, teacher routing, and source map |
-
-## Licenses
-
-Built on G-OPD and verl, with EvalPlus and LiveCodeBench for code evaluation. See the root [MIT license](LICENSE), [third-party notices](THIRD_PARTY.md), and [AIME 2026 data notice](data/aime26/README.md). Model and dataset terms apply separately.
+Built on G-OPD and verl, with EvalPlus and LiveCodeBench for code evaluation. [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [AIME 2026 data notice](data/aime26/README.md). Model and dataset terms apply separately.
